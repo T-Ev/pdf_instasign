@@ -14,6 +14,8 @@ import pdf_instasign
 
 def test_gui_flow():
     tmp = Path(tempfile.mkdtemp())
+    # keep the developer's real settings out of the test run
+    pdf_instasign.CONFIG_PATH = tmp / "config.json"
     pdf = tmp / "blank.pdf"
     doc = fitz.open()
     doc.new_page(width=612, height=792)
@@ -28,11 +30,13 @@ def test_gui_flow():
     im.save(sig_path)
 
     root = tk.Tk()
-    app = pdf_instasign.App(root, str(pdf))
+    app = pdf_instasign.App(root)  # no pdf arg: load deterministically below
     for _ in range(5):
         root.update()
     app.load_sig(str(sig_path))
+    app.load_pdf(str(pdf))
     root.update()
+    assert app.doc is not None
     assert app.sig_im is not None
     assert app.sig_im.getchannel("A").getextrema()[0] == 0, "white bg kept"
 

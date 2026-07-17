@@ -1,71 +1,95 @@
-# <img src="assets/logo.png" width="36" align="top"> PDF InstaSign
+<div align="center">
 
-**Sign PDFs in seconds.** A super-slim desktop tool to sign and date PDF documents.
-One Python file, two clicks per signature, no cloud, no accounts — your
-documents never leave your machine.
+<img src="assets/logo.png" width="96" alt="PDF InstaSign logo">
 
-## Features
+# PDF InstaSign
 
-- **Two-click signing** — first click places your signature, second click
-  places the date. Repeat on any page. A ghost preview follows your mouse.
-- **Arbitrary text** — the *Text…* button places any text (name, "Approved",
-  etc.) wherever you click, then the sign/date flow resumes.
-- **Signature image handling** — point it at a photo/scan of your signature
-  once; white backgrounds are made transparent automatically and the choice
-  is remembered.
-- **Windows Explorer integration** — right-click any PDF → *Sign with PDF
-  InstaSign*.
-- **Safe by default** — output is written as `<name>_signed.pdf`; the
-  original file is never modified. Rotated (scanned) pages are handled
-  correctly.
+**Sign PDFs in seconds.** Open, click, done.
 
-## Install
+![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)
+![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)
+![License: MIT](https://img.shields.io/badge/license-MIT-green)
 
-Requires Python 3.10+ with tkinter (included in the standard Windows installer).
+</div>
 
-```
+Every "free" PDF signing tool wants an account, a subscription, or your
+document on their server. PDF InstaSign is one Python file that does the
+one thing you actually need: put your signature and today's date on a PDF
+and get on with your life. **No cloud. No accounts. Your documents never
+leave your machine.**
+
+![PDF InstaSign screenshot](assets/screenshot.png)
+
+## Why you'll like it
+
+- ⚡ **Two clicks per signature.** First click drops your signature, second
+  click drops the date. A live ghost preview follows your mouse so you
+  always know exactly what you're placing.
+- ✍️ **Bring your real signature.** Point it at a photo or scan of your
+  signature once — white backgrounds are stripped automatically, and it's
+  remembered forever.
+- 📝 **Arbitrary text too.** Names, "Approved", initials — the *Text…*
+  button places any string wherever you click.
+- 🖱️ **Frictionless navigation.** Scroll wheel or arrow keys to flip pages,
+  right-click to remove a stamp, Ctrl/Cmd+Z to undo.
+- 📎 **Explorer integration (Windows).** Right-click any PDF →
+  *Sign with PDF InstaSign*.
+- 🔒 **Safe by default.** Output is written as `<name>_signed.pdf` — the
+  original file is never touched. Rotated scans come out perfectly upright.
+- 🪶 **Genuinely slim.** One script, two dependencies (PyMuPDF + Pillow),
+  runs on Windows, macOS, and Linux.
+
+The result — a real ink-like signature stamped into the PDF:
+
+![Signed output](assets/result.png)
+
+## Quick start
+
+```bash
 git clone https://github.com/T-Ev/pdf_instasign.git
 cd pdf_instasign
 pip install -r requirements.txt
+python pdf_instasign.py            # or:  python pdf_instasign.py contract.pdf
 ```
 
-Optional — add the Explorer right-click entry (current user, no admin):
+Requires Python 3.10+ with tkinter (bundled with the standard installers on
+Windows/macOS; on Linux `sudo apt install python3-tk` or equivalent).
 
-```
+**Windows right-click menu** (optional, current user, no admin):
+
+```powershell
 powershell -ExecutionPolicy Bypass -File install_context_menu.ps1
 ```
 
-On Windows 11 the entry appears under **Show more options** (Shift+right-click).
-Remove it anytime with `uninstall_context_menu.ps1`.
+On Windows 11 the entry lives under **Show more options** (Shift+right-click).
+`uninstall_context_menu.ps1` removes it.
 
-## Use
+## How it works
 
-```
-python pdf_instasign.py [file.pdf]
-```
+1. Open a PDF (button, command-line argument, or right-click menu).
+2. First time only: pick your signature image.
+3. **Click** where the signature goes → **click** where the date goes.
+   Repeat anywhere, on any page. Uncheck **Date** for signature-only mode.
+4. Fine-tune with the **Size** slider or edit the date text freely.
+5. **Save signed PDF.** Done — open it straight from the success dialog.
 
-1. First time: pick your signature image (PNG/JPG of your signature).
-2. **Click** where the signature goes, **click again** where the date goes.
-   Uncheck **Date** to place signatures only.
-3. **Text…** places arbitrary text (**Esc** cancels placement).
-4. **Right-click** a stamp removes it; **Ctrl+Z** undoes the last one.
-5. Adjust the **Size** slider or the date text in the toolbar as needed.
-6. **Save signed PDF**.
-
-Settings live in `pdf_instasign.json` next to the script; the processed
-signature is cached in `tmp/`. Both are local-only and git-ignored.
+Settings are stored in `pdf_instasign.json` next to the script; the
+processed signature is cached in `tmp/`. Both stay on your machine and are
+git-ignored.
 
 ## Tests
 
-```
+```bash
 pip install pytest
 pytest
 ```
 
-`tests/test_stamp.py` renders stamped output and pixel-checks placement on
-pages rotated 0/90/180/270°. `tests/test_gui.py` drives the tkinter UI
-(needs a display).
+- `tests/test_stamp.py` — stamps generated PDFs at page rotations
+  0°/90°/180°/270°, re-renders them, and pixel-checks that every signature,
+  date, and text lands exactly where it was placed.
+- `tests/test_gui.py` — drives the real tkinter UI through the full
+  click-sign → click-date → text → undo → remove flow (needs a display).
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE) — do whatever you like with it.

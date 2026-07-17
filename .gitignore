@@ -4,6 +4,15 @@ pdf_instasign.json
 # generated at runtime
 tmp/
 
+# python
 __pycache__/
 *.pyc
 .pytest_cache/
+.venv/
+venv/
+
+# editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

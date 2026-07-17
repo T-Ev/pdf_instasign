@@ -3,18 +3,20 @@
 
 Usage:  python pdf_instasign.py [file.pdf]
 First left-click places the signature, second click places the date; repeat
-as needed. Right-click a stamp to remove it, Ctrl+Z undoes the last one.
-"Save signed PDF" writes a copy.
+as needed. Right-click (Ctrl+click on macOS) a stamp to remove it,
+Ctrl/Cmd+Z undoes the last one. "Save signed PDF" writes a copy.
 """
 import datetime
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 
 import fitz  # PyMuPDF
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
-from PIL import Image, ImageTk
+from PIL import Image, ImageChops, ImageTk
 
 APP_DIR = Path(__file__).resolve().parent
 APP_NAME = "PDF InstaSign"
@@ -22,6 +24,17 @@ CONFIG_PATH = APP_DIR / "pdf_instasign.json"
 TMP_DIR = APP_DIR / "tmp"
 LOGO_PNG = APP_DIR / "assets" / "logo.png"
 DATE_FONT_PT = 11
+MAC = sys.platform == "darwin"
+
+
+def open_file(path):
+    """Open a file with the platform's default application."""
+    if sys.platform == "win32":
+        os.startfile(path)
+    elif MAC:
+        subprocess.Popen(["open", str(path)])
+    else:
+        subprocess.Popen(["xdg-open", str(path)])
 
 
 # ----------------------------------------------------------------- config
@@ -45,15 +58,11 @@ def prepare_signature(path):
     pixels transparent so the stamp doesn't cover the document.
     Returns (PIL RGBA image, path of PNG to embed in the PDF)."""
     im = Image.open(path).convert("RGBA")
-    alpha = im.getchannel("A")
-    if alpha.getextrema()[0] == 255:  # fully opaque -> strip white bg
-        px = im.load()
-        w, h = im.size
-        for y in range(h):
-            for x in range(w):
-                r, g, b, _ = px[x, y]
-                if min(r, g, b) > 235:
-                    px[x, y] = (r, g, b, 0)
+    im.thumbnail((1600, 1600))  # cap size — plenty for print, keeps UI snappy
+    if im.getchannel("A").getextrema()[0] == 255:  # fully opaque -> strip white bg
+        r, g, b, _ = im.split()
+        darkest = ImageChops.darker(ImageChops.darker(r, g), b)
+        im.putalpha(darkest.point(lambda v: 0 if v > 235 else 255))
     TMP_DIR.mkdir(exist_ok=True)
     tmp = TMP_DIR / "signature.png"
     im.save(tmp)
@@ -109,6 +118,13 @@ class App:
         root.title(APP_NAME)
         root.geometry("980x760")
         try:
+            root.state("zoomed")            # maximize: Windows, some Linux WMs
+        except tk.TclError:
+            try:
+                root.attributes("-zoomed", True)  # other Linux WMs
+            except tk.TclError:
+                pass                        # macOS: keep default size
+        try:
             self._logo = tk.PhotoImage(file=str(LOGO_PNG))
             root.iconphoto(True, self._logo)
         except Exception:
@@ -126,7 +142,7 @@ class App:
         self.resume_pending = "sig"  # sig/date state to return to after text
         self.sig_im = None        # PIL RGBA original
         self.sig_png = None       # processed PNG path for embedding
-        self._photos = []
+        self._sig_cache = {}      # (w, h, alpha) -> PhotoImage
         self._resize_job = None
 
         # ---- toolbar
@@ -162,13 +178,21 @@ class App:
         self.canvas = tk.Canvas(root, bg="#606060", highlightthickness=0, cursor="tcross")
         self.canvas.pack(fill="both", expand=True)
         self.canvas.bind("<Button-1>", self.on_click)
+        # right-click is Button-2 on macOS aqua Tk, Button-3 elsewhere
+        self.canvas.bind("<Button-2>", self.on_rclick)
         self.canvas.bind("<Button-3>", self.on_rclick)
+        if MAC:
+            self.canvas.bind("<Control-Button-1>", self.on_rclick)
         self.canvas.bind("<Motion>", self.on_motion)
         self.canvas.bind("<Leave>", lambda _e: self.canvas.delete("ghost"))
         self.canvas.bind("<Configure>", self.on_resize)
+        self._wheel_acc = 0
+        self.canvas.bind("<MouseWheel>", self.on_wheel)          # Windows / macOS
+        self.canvas.bind("<Button-4>", lambda _e: self.goto(self.page_no - 1))  # Linux
+        self.canvas.bind("<Button-5>", lambda _e: self.goto(self.page_no + 1))
         root.bind("<Left>", lambda _e: self.goto(self.page_no - 1))
         root.bind("<Right>", lambda _e: self.goto(self.page_no + 1))
-        root.bind("<Control-z>", lambda _e: self.undo())
+        root.bind("<Command-z>" if MAC else "<Control-z>", lambda _e: self.undo())
         root.bind("<Escape>", lambda _e: self.cancel_text())
         root.protocol("WM_DELETE_WINDOW", self.on_close)
 
@@ -222,6 +246,8 @@ class App:
             messagebox.showerror(APP_NAME, f"Could not load signature image:\n{exc}")
             return
         self.cfg["sig_path"] = path
+        self._sig_cache.clear()
+        save_config(self.cfg)
         self.redraw_overlays()
         if self.doc:
             self.hint("Click where you want to sign. Right-click a stamp to remove it.")
@@ -259,7 +285,6 @@ class App:
 
     def redraw_overlays(self):
         self.canvas.delete("stamp")
-        self._photos.clear()
         if not self.doc:
             return
         for it in self.items:
@@ -276,11 +301,15 @@ class App:
     def _draw_sig(self, x, y, w, h, tag, alpha):
         z = self.zoom
         pw, ph = max(1, int(w * z)), max(1, int(h * z))
-        im = self.sig_im.resize((pw, ph), Image.LANCZOS)
-        if alpha < 255:
-            im.putalpha(im.getchannel("A").point(lambda v: v * alpha // 255))
-        ph_img = ImageTk.PhotoImage(im)
-        self._photos.append(ph_img)
+        key = (pw, ph, alpha)
+        ph_img = self._sig_cache.get(key)
+        if ph_img is None:
+            if len(self._sig_cache) > 32:  # bound growth during slider drags
+                self._sig_cache.clear()
+            im = self.sig_im.resize((pw, ph), Image.LANCZOS)
+            if alpha < 255:
+                im.putalpha(im.getchannel("A").point(lambda v: v * alpha // 255))
+            ph_img = self._sig_cache[key] = ImageTk.PhotoImage(im)
         self.canvas.create_image(self.img_ox + x * z, self.img_oy + y * z,
                                  anchor="nw", image=ph_img, tags=tag)
 
@@ -409,6 +438,15 @@ class App:
             w, h = self.sig_dims_pt()
             self._draw_sig(x - w / 2, y - h / 2, w, h, tag="ghost", alpha=110)
 
+    def on_wheel(self, ev):
+        # one page per wheel notch (delta ±120 on Windows); macOS trackpads
+        # report small continuous deltas, so accumulate to a lower threshold
+        self._wheel_acc += ev.delta
+        threshold = 5 if MAC else 120
+        if abs(self._wheel_acc) >= threshold:
+            self.goto(self.page_no + (1 if self._wheel_acc < 0 else -1))
+            self._wheel_acc = 0
+
     def on_resize(self, _ev):
         if self._resize_job:
             self.root.after_cancel(self._resize_job)
@@ -451,8 +489,7 @@ class App:
             return
         self.save_settings()
         if messagebox.askyesno(APP_NAME, f"Saved:\n{out}\n\nOpen it now?"):
-            import os
-            os.startfile(out)
+            open_file(out)
 
     def save_settings(self):
         self.cfg["sig_width"] = self.size_var.get()
@@ -465,11 +502,12 @@ class App:
 
 
 def main():
-    try:  # crisp text on high-DPI displays
-        import ctypes
-        ctypes.windll.shcore.SetProcessDpiAwareness(1)
-    except Exception:
-        pass
+    if sys.platform == "win32":
+        try:  # crisp text on high-DPI displays
+            import ctypes
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:
+            pass
     root = tk.Tk()
     pdf = sys.argv[1] if len(sys.argv) > 1 and Path(sys.argv[1]).suffix.lower() == ".pdf" else None
     App(root, pdf)
