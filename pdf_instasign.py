@@ -1,0 +1,480 @@
+#!/usr/bin/env python3
+"""PDF InstaSign — minimal GUI to stamp a signature image + date onto a PDF.
+
+Usage:  python pdf_instasign.py [file.pdf]
+First left-click places the signature, second click places the date; repeat
+as needed. Right-click a stamp to remove it, Ctrl+Z undoes the last one.
+"Save signed PDF" writes a copy.
+"""
+import datetime
+import json
+import sys
+from pathlib import Path
+
+import fitz  # PyMuPDF
+import tkinter as tk
+from tkinter import filedialog, messagebox, simpledialog, ttk
+from PIL import Image, ImageTk
+
+APP_DIR = Path(__file__).resolve().parent
+APP_NAME = "PDF InstaSign"
+CONFIG_PATH = APP_DIR / "pdf_instasign.json"
+TMP_DIR = APP_DIR / "tmp"
+LOGO_PNG = APP_DIR / "assets" / "logo.png"
+DATE_FONT_PT = 11
+
+
+# ----------------------------------------------------------------- config
+def load_config():
+    try:
+        return json.loads(CONFIG_PATH.read_text("utf-8"))
+    except Exception:
+        return {}
+
+
+def save_config(cfg):
+    try:
+        CONFIG_PATH.write_text(json.dumps(cfg, indent=2), "utf-8")
+    except Exception:
+        pass
+
+
+# ------------------------------------------------------- signature image
+def prepare_signature(path):
+    """Load signature image; if it has no transparency, make near-white
+    pixels transparent so the stamp doesn't cover the document.
+    Returns (PIL RGBA image, path of PNG to embed in the PDF)."""
+    im = Image.open(path).convert("RGBA")
+    alpha = im.getchannel("A")
+    if alpha.getextrema()[0] == 255:  # fully opaque -> strip white bg
+        px = im.load()
+        w, h = im.size
+        for y in range(h):
+            for x in range(w):
+                r, g, b, _ = px[x, y]
+                if min(r, g, b) > 235:
+                    px[x, y] = (r, g, b, 0)
+    TMP_DIR.mkdir(exist_ok=True)
+    tmp = TMP_DIR / "signature.png"
+    im.save(tmp)
+    return im, tmp
+
+
+# ------------------------------------------------------------- stamping
+def visible_to_unrotated_rect(page, rect):
+    """Map a rect given in visible (rotated) page coords to the unrotated
+    coordinate system that insert_image/insert_text expect."""
+    if page.rotation == 0:
+        return rect
+    return fitz.Rect(rect) * page.derotation_matrix
+
+
+def date_width_pt(text):
+    return fitz.get_text_length(text, fontname="helv", fontsize=DATE_FONT_PT)
+
+
+def stamp_pdf(src_path, out_path, items, sig_png):
+    """Apply items and save. Each item is a dict with kind 'sig'
+    (page, x, y, w, h) or 'date' (page, x, y, text); coordinates are in
+    visible page points, x/y = top-left."""
+    doc = fitz.open(src_path)
+    for it in items:
+        page = doc[it["page"]]
+        rot = page.rotation
+        if it["kind"] == "sig":
+            rect = fitz.Rect(it["x"], it["y"], it["x"] + it["w"], it["y"] + it["h"])
+            page.insert_image(
+                visible_to_unrotated_rect(page, rect),
+                filename=str(sig_png),
+                keep_proportion=True,
+                rotate=rot,
+            )
+        else:
+            # insert_text wants the text baseline; helv ascent ~0.8em
+            pt = fitz.Point(it["x"], it["y"] + 0.8 * DATE_FONT_PT)
+            if rot:
+                pt = pt * page.derotation_matrix
+            page.insert_text(
+                pt, it["text"], fontsize=DATE_FONT_PT,
+                fontname="helv", color=(0, 0, 0), rotate=rot,
+            )
+    doc.save(out_path)
+    doc.close()
+
+
+# ------------------------------------------------------------------ GUI
+class App:
+    def __init__(self, root, pdf_path=None):
+        self.root = root
+        root.title(APP_NAME)
+        root.geometry("980x760")
+        try:
+            self._logo = tk.PhotoImage(file=str(LOGO_PNG))
+            root.iconphoto(True, self._logo)
+        except Exception:
+            pass
+
+        self.cfg = load_config()
+        self.doc = None
+        self.pdf_path = None
+        self.page_no = 0
+        self.zoom = 1.0
+        self.img_ox = self.img_oy = 0
+        self.items = []           # placed stamps: kind 'sig', 'date' or 'text'
+        self.pending = "sig"      # what the next click places
+        self.pending_text = ""    # text for a pending 'text' placement
+        self.resume_pending = "sig"  # sig/date state to return to after text
+        self.sig_im = None        # PIL RGBA original
+        self.sig_png = None       # processed PNG path for embedding
+        self._photos = []
+        self._resize_job = None
+
+        # ---- toolbar
+        bar = ttk.Frame(root, padding=4)
+        bar.pack(side="top", fill="x")
+        ttk.Button(bar, text="Open PDF…", command=self.open_pdf).pack(side="left")
+        ttk.Button(bar, text="Signature…", command=self.choose_sig).pack(side="left", padx=(4, 12))
+
+        ttk.Button(bar, text="◀", width=3, command=lambda: self.goto(self.page_no - 1)).pack(side="left")
+        self.page_lbl = ttk.Label(bar, text="– / –", width=9, anchor="center")
+        self.page_lbl.pack(side="left")
+        ttk.Button(bar, text="▶", width=3, command=lambda: self.goto(self.page_no + 1)).pack(side="left", padx=(0, 12))
+
+        ttk.Label(bar, text="Size").pack(side="left")
+        self.size_var = tk.IntVar(value=int(self.cfg.get("sig_width", 150)))
+        tk.Scale(bar, from_=60, to=300, orient="horizontal", variable=self.size_var,
+                 showvalue=False, length=110, command=lambda _e: self.redraw_overlays()).pack(side="left", padx=(2, 12))
+
+        self.date_on = tk.BooleanVar(value=self.cfg.get("date_on", True))
+        ttk.Checkbutton(bar, text="Date:", variable=self.date_on,
+                        command=self.on_date_toggle).pack(side="left")
+        self.date_var = tk.StringVar(value=datetime.date.today().strftime(
+            self.cfg.get("date_fmt", "%m/%d/%Y")))
+        e = ttk.Entry(bar, textvariable=self.date_var, width=12)
+        e.pack(side="left", padx=(2, 12))
+        e.bind("<KeyRelease>", lambda _e: self.redraw_overlays())
+
+        ttk.Button(bar, text="Text…", command=self.add_text).pack(side="left", padx=(0, 12))
+
+        ttk.Button(bar, text="Save signed PDF", command=self.save).pack(side="right")
+
+        # ---- canvas
+        self.canvas = tk.Canvas(root, bg="#606060", highlightthickness=0, cursor="tcross")
+        self.canvas.pack(fill="both", expand=True)
+        self.canvas.bind("<Button-1>", self.on_click)
+        self.canvas.bind("<Button-3>", self.on_rclick)
+        self.canvas.bind("<Motion>", self.on_motion)
+        self.canvas.bind("<Leave>", lambda _e: self.canvas.delete("ghost"))
+        self.canvas.bind("<Configure>", self.on_resize)
+        root.bind("<Left>", lambda _e: self.goto(self.page_no - 1))
+        root.bind("<Right>", lambda _e: self.goto(self.page_no + 1))
+        root.bind("<Control-z>", lambda _e: self.undo())
+        root.bind("<Escape>", lambda _e: self.cancel_text())
+        root.protocol("WM_DELETE_WINDOW", self.on_close)
+
+        # ---- status bar
+        self.status = ttk.Label(root, padding=(6, 3), text="Open a PDF to begin.")
+        self.status.pack(side="bottom", fill="x")
+
+        # restore signature
+        sp = self.cfg.get("sig_path")
+        if sp and Path(sp).is_file():
+            self.load_sig(sp)
+        if pdf_path:
+            root.after(50, lambda: self.load_pdf(pdf_path))
+
+    # ------------------------------------------------------------ files
+    def open_pdf(self):
+        p = filedialog.askopenfilename(title="Open PDF", filetypes=[("PDF files", "*.pdf")])
+        if p:
+            self.load_pdf(p)
+
+    def load_pdf(self, path):
+        try:
+            doc = fitz.open(path)
+        except Exception as exc:
+            messagebox.showerror(APP_NAME, f"Could not open PDF:\n{exc}")
+            return
+        if self.doc:
+            self.doc.close()
+        self.doc, self.pdf_path = doc, path
+        self.page_no, self.items = 0, []
+        self.pending = self.resume_pending = "sig"
+        self.root.title(f"{APP_NAME} — {Path(path).name}")
+        self.render()
+        if not self.sig_im:
+            self.hint("Now pick your signature image (Signature… button).")
+            self.choose_sig()
+        else:
+            self.hint("Click where you want to sign. Right-click a stamp to remove it.")
+
+    def choose_sig(self):
+        p = filedialog.askopenfilename(
+            title="Choose signature image",
+            filetypes=[("Images", "*.png *.jpg *.jpeg *.gif *.bmp"), ("All files", "*.*")])
+        if p:
+            self.load_sig(p)
+
+    def load_sig(self, path):
+        try:
+            self.sig_im, self.sig_png = prepare_signature(path)
+        except Exception as exc:
+            messagebox.showerror(APP_NAME, f"Could not load signature image:\n{exc}")
+            return
+        self.cfg["sig_path"] = path
+        self.redraw_overlays()
+        if self.doc:
+            self.hint("Click where you want to sign. Right-click a stamp to remove it.")
+
+    # -------------------------------------------------------- rendering
+    def render(self):
+        if not self.doc:
+            return
+        self.canvas.delete("all")
+        page = self.doc[self.page_no]
+        cw = max(self.canvas.winfo_width(), 100)
+        ch = max(self.canvas.winfo_height(), 100)
+        pr = page.rect
+        self.zoom = min((cw - 16) / pr.width, (ch - 16) / pr.height, 3.0)
+        pix = page.get_pixmap(matrix=fitz.Matrix(self.zoom, self.zoom))
+        img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+        self._page_photo = ImageTk.PhotoImage(img)
+        self.img_ox = (cw - pix.width) // 2
+        self.img_oy = (ch - pix.height) // 2
+        self.canvas.create_image(self.img_ox, self.img_oy, anchor="nw",
+                                 image=self._page_photo, tags="page")
+        self.page_lbl.config(text=f"{self.page_no + 1} / {len(self.doc)}")
+        self.redraw_overlays()
+
+    def sig_dims_pt(self):
+        w = self.size_var.get()
+        h = w * self.sig_im.height / self.sig_im.width
+        return w, h
+
+    def text_dims_pt(self, text):
+        return date_width_pt(text or " "), DATE_FONT_PT
+
+    def date_dims_pt(self):
+        return self.text_dims_pt(self.date_var.get().strip() or "00/00/0000")
+
+    def redraw_overlays(self):
+        self.canvas.delete("stamp")
+        self._photos.clear()
+        if not self.doc:
+            return
+        for it in self.items:
+            if it["page"] != self.page_no:
+                continue
+            if it["kind"] == "sig":
+                self._draw_sig(it["x"], it["y"], it["w"], it["h"], tag="stamp", alpha=255)
+            elif it["kind"] == "date":
+                self._draw_text(it["x"], it["y"], self.date_var.get().strip(),
+                                tag="stamp", ghost=False)
+            else:
+                self._draw_text(it["x"], it["y"], it["text"], tag="stamp", ghost=False)
+
+    def _draw_sig(self, x, y, w, h, tag, alpha):
+        z = self.zoom
+        pw, ph = max(1, int(w * z)), max(1, int(h * z))
+        im = self.sig_im.resize((pw, ph), Image.LANCZOS)
+        if alpha < 255:
+            im.putalpha(im.getchannel("A").point(lambda v: v * alpha // 255))
+        ph_img = ImageTk.PhotoImage(im)
+        self._photos.append(ph_img)
+        self.canvas.create_image(self.img_ox + x * z, self.img_oy + y * z,
+                                 anchor="nw", image=ph_img, tags=tag)
+
+    def _draw_text(self, x, y, text, tag, ghost):
+        z = self.zoom
+        fs = max(6, int(DATE_FONT_PT * z))
+        self.canvas.create_text(self.img_ox + x * z, self.img_oy + y * z,
+                                anchor="nw", text=text,
+                                font=("Helvetica", -fs),
+                                fill="gray35" if ghost else "black", tags=tag)
+
+    # ------------------------------------------------------ interaction
+    def canvas_to_pdf(self, ex, ey):
+        return (ex - self.img_ox) / self.zoom, (ey - self.img_oy) / self.zoom
+
+    def _item_dims(self, it):
+        if it["kind"] == "sig":
+            return it["w"], it["h"]
+        if it["kind"] == "date":
+            return self.date_dims_pt()
+        return self.text_dims_pt(it["text"])
+
+    def on_click(self, ev):
+        if not self.doc:
+            return
+        x, y = self.canvas_to_pdf(ev.x, ev.y)
+        pr = self.doc[self.page_no].rect
+        if self.pending == "text":
+            w, h = self.text_dims_pt(self.pending_text)
+            x = min(max(x - w / 2, 0), pr.width - w)
+            y = min(max(y - h / 2, 0), pr.height - h)
+            self.items.append(dict(kind="text", page=self.page_no, x=x, y=y,
+                                   text=self.pending_text))
+            self.pending = self.resume_pending
+            self.hint("Text placed.")
+        elif self.pending == "date":
+            w, h = self.date_dims_pt()
+            x = min(max(x - w / 2, 0), pr.width - w)   # click = centre
+            y = min(max(y - h / 2, 0), pr.height - h)
+            self.items.append(dict(kind="date", page=self.page_no, x=x, y=y))
+            self.pending = "sig"
+            self.hint("Date placed. Click to place another signature, or save.")
+        else:
+            if not self.sig_im:
+                self.choose_sig()
+                return
+            w, h = self.sig_dims_pt()
+            x = min(max(x - w / 2, 0), pr.width - w)
+            y = min(max(y - h / 2, 0), pr.height - h)
+            self.items.append(dict(kind="sig", page=self.page_no, x=x, y=y, w=w, h=h))
+            if self.date_on.get():
+                self.pending = "date"
+                self.hint("Signature placed — now click where the date should go.")
+            else:
+                self.hint("Signature placed. Save when ready.")
+        self.redraw_overlays()
+
+    def on_rclick(self, ev):
+        x, y = self.canvas_to_pdf(ev.x, ev.y)
+        for it in reversed(self.items):
+            w, h = self._item_dims(it)
+            if it["page"] == self.page_no and it["x"] <= x <= it["x"] + w \
+                    and it["y"] <= y <= it["y"] + h:
+                last = it is self.items[-1]
+                self.items.remove(it)
+                if last:
+                    self._rearm(it)
+                self.redraw_overlays()
+                self.hint(f"{it['kind'].capitalize()} removed.")
+                return
+
+    def _rearm(self, it):
+        """After removing the last item, make the next click re-place its kind."""
+        if it["kind"] == "text":
+            self.pending_text = it["text"]
+            if self.pending != "text":
+                self.resume_pending = self.pending
+        self.pending = it["kind"]
+
+    def undo(self):
+        if self.items:
+            it = self.items.pop()
+            self._rearm(it)
+            self.redraw_overlays()
+            self.hint("Undone.")
+
+    def add_text(self):
+        if not self.doc:
+            messagebox.showinfo(APP_NAME, "Open a PDF first.")
+            return
+        s = simpledialog.askstring("Place text", "Text to place:", parent=self.root)
+        if s and s.strip():
+            self.pending_text = s.strip()
+            if self.pending != "text":
+                self.resume_pending = self.pending
+            self.pending = "text"
+            self.hint("Click where the text should go (Esc to cancel).")
+
+    def cancel_text(self):
+        if self.pending == "text":
+            self.pending = self.resume_pending
+            self.canvas.delete("ghost")
+            self.hint("Text placement cancelled.")
+
+    def on_date_toggle(self):
+        if not self.date_on.get():
+            if self.pending == "date":
+                self.pending = "sig"
+            if self.resume_pending == "date":
+                self.resume_pending = "sig"
+        self.redraw_overlays()
+
+    def on_motion(self, ev):
+        self.canvas.delete("ghost")
+        if not self.doc:
+            return
+        x, y = self.canvas_to_pdf(ev.x, ev.y)
+        if self.pending == "text":
+            w, h = self.text_dims_pt(self.pending_text)
+            self._draw_text(x - w / 2, y - h / 2, self.pending_text, tag="ghost", ghost=True)
+        elif self.pending == "date":
+            w, h = self.date_dims_pt()
+            self._draw_text(x - w / 2, y - h / 2, self.date_var.get().strip(),
+                            tag="ghost", ghost=True)
+        elif self.sig_im:
+            w, h = self.sig_dims_pt()
+            self._draw_sig(x - w / 2, y - h / 2, w, h, tag="ghost", alpha=110)
+
+    def on_resize(self, _ev):
+        if self._resize_job:
+            self.root.after_cancel(self._resize_job)
+        self._resize_job = self.root.after(120, self.render)
+
+    def goto(self, n):
+        if self.doc and 0 <= n < len(self.doc):
+            self.page_no = n
+            self.render()
+
+    def hint(self, text):
+        self.status.config(text=text)
+
+    # ------------------------------------------------------------- save
+    def save(self):
+        if not self.doc:
+            messagebox.showinfo(APP_NAME, "Open a PDF first.")
+            return
+        if not self.items:
+            messagebox.showinfo(APP_NAME, "Click on the page to place your signature first.")
+            return
+        src = Path(self.pdf_path)
+        out = filedialog.asksaveasfilename(
+            title="Save signed PDF", defaultextension=".pdf",
+            initialdir=str(src.parent), initialfile=f"{src.stem}_signed.pdf",
+            filetypes=[("PDF files", "*.pdf")])
+        if not out:
+            return
+        if Path(out).resolve() == src.resolve():
+            messagebox.showerror(APP_NAME, "Please choose a different name — "
+                                 "overwriting the original is not allowed.")
+            return
+        date_text = self.date_var.get().strip()
+        items = [dict(it, text=date_text) if it["kind"] == "date" else dict(it)
+                 for it in self.items if not (it["kind"] == "date" and not date_text)]
+        try:
+            stamp_pdf(self.pdf_path, out, items, self.sig_png)
+        except Exception as exc:
+            messagebox.showerror(APP_NAME, f"Saving failed:\n{exc}")
+            return
+        self.save_settings()
+        if messagebox.askyesno(APP_NAME, f"Saved:\n{out}\n\nOpen it now?"):
+            import os
+            os.startfile(out)
+
+    def save_settings(self):
+        self.cfg["sig_width"] = self.size_var.get()
+        self.cfg["date_on"] = self.date_on.get()
+        save_config(self.cfg)
+
+    def on_close(self):
+        self.save_settings()
+        self.root.destroy()
+
+
+def main():
+    try:  # crisp text on high-DPI displays
+        import ctypes
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        pass
+    root = tk.Tk()
+    pdf = sys.argv[1] if len(sys.argv) > 1 and Path(sys.argv[1]).suffix.lower() == ".pdf" else None
+    App(root, pdf)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

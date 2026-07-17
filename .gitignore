@@ -1,0 +1,9 @@
+# personal settings (stores the local path to your signature image)
+pdf_instasign.json
+
+# generated at runtime
+tmp/
+
+__pycache__/
+*.pyc
+.pytest_cache/
