@@ -4,6 +4,9 @@ pdf_instasign.json
 # generated at runtime
 tmp/
 
+# personal marketing material (thread drafts, demo recordings)
+marketing/
+
 # python
 __pycache__/
 *.pyc
