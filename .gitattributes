@@ -1,0 +1,9 @@
+# shell scripts must keep LF or they break on Linux/macOS
+*.sh text eol=lf
+# PowerShell is happiest with CRLF
+*.ps1 text eol=crlf
+# never touch binary assets
+*.png binary
+*.ico binary
+*.gif binary
+*.pdf binary
