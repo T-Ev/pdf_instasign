@@ -32,8 +32,9 @@ leave your machine.**
   button places any string wherever you click.
 - 🖱️ **Frictionless navigation.** Scroll wheel or arrow keys to flip pages,
   Shift+scroll to resize the signature or text you're about to place,
-  right-click to remove a stamp, Ctrl/Cmd+Z to undo.
-- 📎 **Explorer integration (Windows).** Right-click any PDF →
+  right-click (Ctrl+click on macOS) to remove a stamp, Ctrl/Cmd+Z to undo.
+- 📎 **Right-click integration.** Windows Explorer, macOS Finder Quick
+  Actions, and Linux "Open With" — right-click any PDF →
   *Sign with PDF InstaSign*.
 - 🔒 **Safe by default.** Output is written as `<name>_signed.pdf` — the
   original file is never touched. Rotated scans come out perfectly upright.
@@ -56,7 +57,11 @@ python pdf_instasign.py            # or:  python pdf_instasign.py contract.pdf
 Requires Python 3.10+ with tkinter (bundled with the standard installers on
 Windows/macOS; on Linux `sudo apt install python3-tk` or equivalent).
 
-**Windows right-click menu** (optional, current user, no admin):
+## Right-click menu integration (optional)
+
+All three are per-user and need no admin rights.
+
+### Windows
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File install_context_menu.ps1
@@ -64,6 +69,32 @@ powershell -ExecutionPolicy Bypass -File install_context_menu.ps1
 
 On Windows 11 the entry lives under **Show more options** (Shift+right-click).
 `uninstall_context_menu.ps1` removes it.
+
+### macOS (Finder Quick Action)
+
+1. Open **Automator** → New Document → **Quick Action**.
+2. Set *Workflow receives current* to **PDF files** in **Finder**.
+3. Add a **Run Shell Script** action and set *Pass input* to **as arguments**.
+4. Replace the script body with (adjust the path to your clone):
+
+   ```bash
+   /usr/bin/env python3 "$HOME/pdf_instasign/pdf_instasign.py" "$1" &
+   ```
+
+5. Save as **Sign with PDF InstaSign**.
+
+Now right-click any PDF → **Quick Actions** → *Sign with PDF InstaSign*.
+To remove it, delete `~/Library/Services/Sign with PDF InstaSign.workflow`.
+
+### Linux
+
+```bash
+bash install_context_menu_linux.sh
+```
+
+Adds **Open With → PDF InstaSign** on every desktop environment (via a
+`.desktop` entry) and, on GNOME Files, a right-click **Scripts** entry.
+The script prints the uninstall one-liner.
 
 ## How it works
 
