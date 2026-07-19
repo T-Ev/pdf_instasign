@@ -31,6 +31,7 @@ leave your machine.**
 - 📝 **Arbitrary text too.** Names, "Approved", initials — the *Text…*
   button places any string wherever you click.
 - 🖱️ **Frictionless navigation.** Scroll wheel or arrow keys to flip pages,
+  Shift+scroll to resize the signature or text you're about to place,
   right-click to remove a stamp, Ctrl/Cmd+Z to undo.
 - 📎 **Explorer integration (Windows).** Right-click any PDF →
   *Sign with PDF InstaSign*.

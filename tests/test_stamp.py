@@ -10,7 +10,7 @@ import pytest
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from pdf_instasign import stamp_pdf, date_width_pt, DATE_FONT_PT
+from pdf_instasign import stamp_pdf, date_width_pt, prepare_signature, DATE_FONT_PT
 
 DATE = "07/16/2026"
 
@@ -87,8 +87,27 @@ def test_placement(rot, tmp_path=None):
         and txt[3] <= 460 + DATE_FONT_PT + 3, f"rot={rot} text {txt}"
 
 
+def test_white_removal_preserves_existing_transparency():
+    """A signature can be partially transparent AND have an opaque white
+    background (regression: such images were left untouched)."""
+    tmp = Path(tempfile.mkdtemp())
+    src = tmp / "sig.png"
+    im = Image.new("RGBA", (60, 30), (255, 255, 255, 255))  # opaque white bg
+    for x in range(10, 50):
+        im.putpixel((x, 15), (20, 20, 120, 255))            # ink stroke
+    im.putpixel((0, 0), (0, 0, 0, 0))                       # existing transparency
+    im.save(src)
+    out, _ = prepare_signature(str(src))
+    a = out.getchannel("A")
+    assert a.getpixel((5, 5)) == 0, "white background not stripped"
+    assert a.getpixel((30, 15)) == 255, "ink stroke lost"
+    assert a.getpixel((0, 0)) == 0, "existing transparency lost"
+
+
 if __name__ == "__main__":
     for r in (0, 90, 180, 270):
         test_placement(r)
         print(f"rot={r}: PASS")
+    test_white_removal_preserves_existing_transparency()
+    print("white-removal: PASS")
     print("ALL PASS")

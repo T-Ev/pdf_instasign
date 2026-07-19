@@ -3,8 +3,9 @@
 
 Usage:  python pdf_instasign.py [file.pdf]
 First left-click places the signature, second click places the date; repeat
-as needed. Right-click (Ctrl+click on macOS) a stamp to remove it,
-Ctrl/Cmd+Z undoes the last one. "Save signed PDF" writes a copy.
+as needed. Scroll to flip pages, Shift+scroll to resize what you're placing.
+Right-click (Ctrl+click on macOS) a stamp to remove it, Ctrl/Cmd+Z undoes
+the last one. "Save signed PDF" writes a copy.
 """
 import datetime
 import json
@@ -54,15 +55,16 @@ def save_config(cfg):
 
 # ------------------------------------------------------- signature image
 def prepare_signature(path):
-    """Load signature image; if it has no transparency, make near-white
-    pixels transparent so the stamp doesn't cover the document.
+    """Load signature image and make near-white pixels transparent so the
+    stamp doesn't cover the document (existing transparency is preserved —
+    images can be partially transparent yet still have a white background).
     Returns (PIL RGBA image, path of PNG to embed in the PDF)."""
     im = Image.open(path).convert("RGBA")
     im.thumbnail((1600, 1600))  # cap size — plenty for print, keeps UI snappy
-    if im.getchannel("A").getextrema()[0] == 255:  # fully opaque -> strip white bg
-        r, g, b, _ = im.split()
-        darkest = ImageChops.darker(ImageChops.darker(r, g), b)
-        im.putalpha(darkest.point(lambda v: 0 if v > 235 else 255))
+    r, g, b, a = im.split()
+    darkest = ImageChops.darker(ImageChops.darker(r, g), b)
+    not_white = darkest.point(lambda v: 0 if v > 235 else 255)
+    im.putalpha(ImageChops.darker(a, not_white))
     TMP_DIR.mkdir(exist_ok=True)
     tmp = TMP_DIR / "signature.png"
     im.save(tmp)
@@ -78,8 +80,8 @@ def visible_to_unrotated_rect(page, rect):
     return fitz.Rect(rect) * page.derotation_matrix
 
 
-def date_width_pt(text):
-    return fitz.get_text_length(text, fontname="helv", fontsize=DATE_FONT_PT)
+def date_width_pt(text, fs=DATE_FONT_PT):
+    return fitz.get_text_length(text, fontname="helv", fontsize=fs)
 
 
 def stamp_pdf(src_path, out_path, items, sig_png):
@@ -99,12 +101,13 @@ def stamp_pdf(src_path, out_path, items, sig_png):
                 rotate=rot,
             )
         else:
+            fs = it.get("fs", DATE_FONT_PT)
             # insert_text wants the text baseline; helv ascent ~0.8em
-            pt = fitz.Point(it["x"], it["y"] + 0.8 * DATE_FONT_PT)
+            pt = fitz.Point(it["x"], it["y"] + 0.8 * fs)
             if rot:
                 pt = pt * page.derotation_matrix
             page.insert_text(
-                pt, it["text"], fontsize=DATE_FONT_PT,
+                pt, it["text"], fontsize=fs,
                 fontname="helv", color=(0, 0, 0), rotate=rot,
             )
     doc.save(out_path)
@@ -144,6 +147,8 @@ class App:
         self.sig_png = None       # processed PNG path for embedding
         self._sig_cache = {}      # (w, h, alpha) -> PhotoImage
         self._resize_job = None
+        self._last_mouse = None
+        self.font_pt = int(self.cfg.get("text_pt", DATE_FONT_PT))
 
         # ---- toolbar
         bar = ttk.Frame(root, padding=4)
@@ -190,6 +195,10 @@ class App:
         self.canvas.bind("<MouseWheel>", self.on_wheel)          # Windows / macOS
         self.canvas.bind("<Button-4>", lambda _e: self.goto(self.page_no - 1))  # Linux
         self.canvas.bind("<Button-5>", lambda _e: self.goto(self.page_no + 1))
+        # horizontal scroll (Shift+wheel) resizes what you're placing
+        self.canvas.bind("<Shift-MouseWheel>", self.on_hwheel)
+        self.canvas.bind("<Shift-Button-4>", lambda _e: self.resize_pending(+1))
+        self.canvas.bind("<Shift-Button-5>", lambda _e: self.resize_pending(-1))
         root.bind("<Left>", lambda _e: self.goto(self.page_no - 1))
         root.bind("<Right>", lambda _e: self.goto(self.page_no + 1))
         root.bind("<Command-z>" if MAC else "<Control-z>", lambda _e: self.undo())
@@ -277,11 +286,12 @@ class App:
         h = w * self.sig_im.height / self.sig_im.width
         return w, h
 
-    def text_dims_pt(self, text):
-        return date_width_pt(text or " "), DATE_FONT_PT
+    def text_dims_pt(self, text, fs=None):
+        fs = fs or self.font_pt
+        return date_width_pt(text or " ", fs), fs
 
-    def date_dims_pt(self):
-        return self.text_dims_pt(self.date_var.get().strip() or "00/00/0000")
+    def date_dims_pt(self, fs=None):
+        return self.text_dims_pt(self.date_var.get().strip() or "00/00/0000", fs)
 
     def redraw_overlays(self):
         self.canvas.delete("stamp")
@@ -294,9 +304,10 @@ class App:
                 self._draw_sig(it["x"], it["y"], it["w"], it["h"], tag="stamp", alpha=255)
             elif it["kind"] == "date":
                 self._draw_text(it["x"], it["y"], self.date_var.get().strip(),
-                                tag="stamp", ghost=False)
+                                tag="stamp", ghost=False, fs=it.get("fs"))
             else:
-                self._draw_text(it["x"], it["y"], it["text"], tag="stamp", ghost=False)
+                self._draw_text(it["x"], it["y"], it["text"], tag="stamp",
+                                ghost=False, fs=it.get("fs"))
 
     def _draw_sig(self, x, y, w, h, tag, alpha):
         z = self.zoom
@@ -313,12 +324,12 @@ class App:
         self.canvas.create_image(self.img_ox + x * z, self.img_oy + y * z,
                                  anchor="nw", image=ph_img, tags=tag)
 
-    def _draw_text(self, x, y, text, tag, ghost):
+    def _draw_text(self, x, y, text, tag, ghost, fs=None):
         z = self.zoom
-        fs = max(6, int(DATE_FONT_PT * z))
+        px = max(6, int((fs or self.font_pt) * z))
         self.canvas.create_text(self.img_ox + x * z, self.img_oy + y * z,
                                 anchor="nw", text=text,
-                                font=("Helvetica", -fs),
+                                font=("Helvetica", -px),
                                 fill="gray35" if ghost else "black", tags=tag)
 
     # ------------------------------------------------------ interaction
@@ -329,8 +340,8 @@ class App:
         if it["kind"] == "sig":
             return it["w"], it["h"]
         if it["kind"] == "date":
-            return self.date_dims_pt()
-        return self.text_dims_pt(it["text"])
+            return self.date_dims_pt(it.get("fs"))
+        return self.text_dims_pt(it["text"], it.get("fs"))
 
     def on_click(self, ev):
         if not self.doc:
@@ -342,14 +353,15 @@ class App:
             x = min(max(x - w / 2, 0), pr.width - w)
             y = min(max(y - h / 2, 0), pr.height - h)
             self.items.append(dict(kind="text", page=self.page_no, x=x, y=y,
-                                   text=self.pending_text))
+                                   text=self.pending_text, fs=self.font_pt))
             self.pending = self.resume_pending
             self.hint("Text placed.")
         elif self.pending == "date":
             w, h = self.date_dims_pt()
             x = min(max(x - w / 2, 0), pr.width - w)   # click = centre
             y = min(max(y - h / 2, 0), pr.height - h)
-            self.items.append(dict(kind="date", page=self.page_no, x=x, y=y))
+            self.items.append(dict(kind="date", page=self.page_no, x=x, y=y,
+                                   fs=self.font_pt))
             self.pending = "sig"
             self.hint("Date placed. Click to place another signature, or save.")
         else:
@@ -423,6 +435,7 @@ class App:
         self.redraw_overlays()
 
     def on_motion(self, ev):
+        self._last_mouse = (ev.x, ev.y)
         self.canvas.delete("ghost")
         if not self.doc:
             return
@@ -437,6 +450,20 @@ class App:
         elif self.sig_im:
             w, h = self.sig_dims_pt()
             self._draw_sig(x - w / 2, y - h / 2, w, h, tag="ghost", alpha=110)
+
+    def on_hwheel(self, ev):
+        self.resize_pending(1 if ev.delta > 0 else -1)
+
+    def resize_pending(self, direction):
+        """Shift+scroll: grow/shrink whatever the next click will place."""
+        if self.pending in ("date", "text"):
+            self.font_pt = min(max(self.font_pt + direction, 6), 36)
+        else:
+            self.size_var.set(min(max(self.size_var.get() + direction * 6, 60), 300))
+        self.redraw_overlays()
+        if self._last_mouse:  # live-update the ghost under the cursor
+            self.on_motion(type("E", (), {"x": self._last_mouse[0],
+                                          "y": self._last_mouse[1]}))
 
     def on_wheel(self, ev):
         # one page per wheel notch (delta ±120 on Windows); macOS trackpads
@@ -494,6 +521,7 @@ class App:
     def save_settings(self):
         self.cfg["sig_width"] = self.size_var.get()
         self.cfg["date_on"] = self.date_on.get()
+        self.cfg["text_pt"] = self.font_pt
         save_config(self.cfg)
 
     def on_close(self):

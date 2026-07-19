@@ -88,6 +88,20 @@ def test_gui_flow():
     app.cancel_text()
     assert app.pending == "date"
 
+    # Shift+scroll: date/text pending resizes font, sig pending resizes signature
+    f0 = app.font_pt
+    app.resize_pending(+1)
+    assert app.font_pt == f0 + 1
+    app.resize_pending(-1)
+    assert app.font_pt == f0
+    saved_pending, app.pending = app.pending, "sig"
+    w0 = app.size_var.get()
+    app.resize_pending(+1)
+    assert app.size_var.get() == w0 + 6
+    app.resize_pending(-1)
+    assert app.size_var.get() == w0
+    app.pending = saved_pending
+
     # date checkbox off -> clicks place signatures only
     app.date_on.set(False)
     app.on_date_toggle()
